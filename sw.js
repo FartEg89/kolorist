@@ -1,8 +1,8 @@
-const VERSION='kolorist-2.1.1';
-const files=['./','./style.css?v=2.1.1','./model.js?v=2.1.1','./backup.js?v=2.1.1','./cabinet.js?v=2.1.1','./app.js?v=2.1.1','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
+const VERSION='kolorist-2.2.1';
+const files=['./','./index.html','./style.css?v=2.2.1','./model.js?v=2.2.1','./backup.js?v=2.2.1','./cabinet.js?v=2.2.1','./app.js?v=2.2.1','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 const urls=new Set(files.map(file=>new URL(file,self.registration.scope).href));
 const scopeKey=new URL(self.registration.scope).pathname;
-const cacheName=VERSION+scopeKey;
+const cacheName=VERSION+':'+scopeKey;
 self.addEventListener('install',event=>event.waitUntil((async()=>{
   const cache=await caches.open(cacheName);
   await cache.addAll(files.map(file=>new Request(file,{cache:'reload'})));

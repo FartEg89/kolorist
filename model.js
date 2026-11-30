@@ -123,12 +123,53 @@ function date(value) {
   requireThat(Number.isFinite(+parsed) && parsed.toISOString().slice(0,10)===value,'Такой даты нет.');
   return value;
 }
+function matchingClient(row, value) {
+  const query=value.trim().toLocaleLowerCase('ru').replaceAll('ё','е');
+  if (!query || row.name.toLocaleLowerCase('ru').replaceAll('ё','е').includes(query)) return true;
+  if (!/^[+\d\s()-]+$/.test(query)) return false;
+  const digits=query.replace(/\D/g,'');
+  const phone=row.phone.replace(/\D/g,'');
+  const normalize=number=>number.length===11 && /^[78]/.test(number)?number.slice(1):number;
+  return Boolean(digits && (phone.includes(digits) || normalize(phone).includes(normalize(digits))));
+}
+function repeatVisitMaterials(items, materials) {
+  const active=new Set(materials.filter(row=>row.active).map(row=>row.id));
+  const qty={};
+  const skipped=[];
+  for (const row of items) {
+    if (active.has(row.id)) qty[row.id]=row.qty;
+    else skipped.push({name:row.name,qty:row.qty,unit:row.unit});
+  }
+  return {qty,skipped};
+}
+function shiftPeriod(value, mode, offset) {
+  const calendar=new Date(date(value)+'T00:00:00Z');
+  if (mode==='month') {
+    calendar.setUTCDate(1);
+    calendar.setUTCMonth(calendar.getUTCMonth()+offset);
+  } else calendar.setUTCDate(calendar.getUTCDate()+offset);
+  return calendar.toISOString().slice(0,10);
+}
 const blankVisit = () => ({id:uid(),date:today(),client:'',name:'',work:'',recipe:'',note:'',
   amount:'',type:'%',target:'работа',qty:{},original:[],refresh:false});
 function discount(fields) {
   const type=fields.type==='₽'?'₽':'%',target=fields.target==='весь_чек'?'весь_чек':'работа';
   const amount=fixed(fields.amount,'Скидка',10000000);
   return {type,target,amount:(type==='%'?Math.min(amount,10000):amount)/100};
+}
+function clientDiscount(person, defaults) {
+  return discount(person?.benefit?person:defaults);
+}
+function withVisitClient(visit, person, defaults) {
+  const client=person?.id||'';
+  const name=person?.name||'';
+  const benefit=visit.editing||visit.client===client?{}:clientDiscount(person,defaults);
+  return {...visit,...benefit,client,name};
+}
+function visitHasContent(visit, defaults, expectedDiscount) {
+  return String(visit.work??'')!==String(defaults.work??'') || Boolean(visit.recipe||visit.note||
+    Object.keys(visit.qty).length||visit.skippedMaterials?.length) ||
+    Number(visit.amount||0)!==expectedDiscount.amount || visit.type!==expectedDiscount.type || visit.target!==expectedDiscount.target;
 }
 function calculate(draft, materials) {
   const work=fixed(draft.work,'Стоимость работы',10000000);
@@ -157,12 +198,17 @@ function calculate(draft, materials) {
   return {work,items,fund,retail,saving,total,net:total-fund,...discountRules};
 }
 const newest = (a,b) => b.date.localeCompare(a.date) || (b.created || '').localeCompare(a.created || '');
+function visitSources(visits, client, through) {
+  if (!client||!through) return {};
+  const history=visits.filter(row=>row.client===client && row.date<=through).sort(newest);
+  return {previous:history[0],formula:history.find(row=>row.recipe?.trim())};
+}
 function report(state,prefix) {
   const visits=state.visits.filter(row=>row.date.startsWith(prefix)).sort(newest);
   const sum=(rows,key)=>rows.reduce((amount,row)=>amount+row[key],0);
   const total=sum(visits,'total'),fund=sum(visits,'fund');
   const expenses=sum(state.purchases.filter(row=>row.date.startsWith(prefix)),'total');
-  return {visits,total,fund,expenses,net:sum(visits,'net'),balance:fund-expenses,
+  return {visits,total,fund,expenses,net:sum(visits,'net'),afterPurchases:total-expenses,balance:fund-expenses,
     all:sum(state.visits,'fund')-sum(state.purchases,'total'),average:visits.length?Math.round(total/visits.length):0};
 }
 function text(value,max,required=false) {

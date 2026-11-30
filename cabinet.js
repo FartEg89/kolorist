@@ -163,6 +163,12 @@ function normalizeState(raw) {
   return {...value,preferences:preferencesFrom(value.preferences)};
 }
 
+async function readBackupState() {
+  if (inAPK) return stored;
+  await writes;
+  return normalizeState(await getDB('data'));
+}
+
 async function read() {
   if (inAPK) stored=normalizeState(await androidCall('read',{}));
   else stored=normalizeState(await dbAction('readonly',(_store,get,done)=>get('data',data=>

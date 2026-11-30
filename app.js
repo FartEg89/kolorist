@@ -115,10 +115,15 @@ function freshDraft() {
   const p=state.preferences;
   return {...blankVisit(),work:p.defaultWork,amount:p.defaultAmount||'',type:p.defaultType,target:p.defaultTarget};
 }
-function setDraft(next) {
+async function setDraft(next) {
+  // Переход между черновиками показываем после того, как он сохранён.
+  clearTimeout(draftTimer);
+  nextDraft=null;
+  pendingDraft=saveDraft(clone(next));
+  await pendingDraft;
   draft=next;
   visitLists=new Set();
-  remember();
+  dialog.close();
   jump('visit');
 }
 const discountFields = row => box('div','duo',
@@ -128,20 +133,41 @@ const discountFields = row => box('div','duo',
 function personLabel() { return draft.name||'Без клиента'; }
 function setPerson(person) {
   const defaults=freshDraft();
-  const benefit=person?.benefit?discount(person):discount(defaults);
-  Object.assign(draft,{...benefit,client:person?.id||'',name:person?.name||''});
-  remember();
-  dialog.close();
-  render();
+  const destination=person?.name||'Без клиента';
+  const apply=visit=>setDraft(withVisitClient(visit,person,defaults));
+  if (draft.client===(person?.id||'')) {
+    if (!draft.editing && draft.name!==(person?.name||'')) return apply(draft);
+    dialog.close();
+    return;
+  }
+  if (draft.editing) {
+    confirm('Изменить клиента в сохранённом визите?',
+      'После сохранения визит будет связан с «'+destination+'». Формула, заметка, расходники и сумма сохранятся.',
+      ()=>apply(draft),'Изменить клиента');
+    return;
+  }
+  const current=state.clients.find(row=>row.id===draft.client);
+  if ((draft.client||draft.recipe||draft.note) && visitHasContent(draft,defaults,clientDiscount(current,defaults))) {
+    show('Сменить клиента в черновике?',
+      dim('В визите для «'+personLabel()+'» уже есть данные. Новый клиент — «'+destination+'».'),
+      dim('При переносе расчёт скидки возьмётся из карточки нового клиента или настроек кабинета.'),
+      box('div','stack',b('Начать новый визит',()=>apply({...defaults,date:draft.date}),'primary'),
+        actions(b('Отмена',()=>dialog.close()),b('Перенести данные визита',()=>apply(draft)))));
+    return;
+  }
+  return apply(draft);
 }
 function chooseClient() {
   const search=input('search','',{type:'search',placeholder:'Имя или телефон'});
   const results=box('div','stack');
   function list() {
-    const q=search.value.trim().toLocaleLowerCase('ru');
-    const matching=state.clients.filter(row=>row.name.toLocaleLowerCase('ru').includes(q)||row.phone.includes(q));
-    results.replaceChildren(...matching.slice(0,30).map(row=>b(row.name,()=>setPerson(row))));
-    if (!matching.length) results.append(dim(q?'Никого не нашли.':'Здесь появятся ваши клиенты.'));
+    const matching=state.clients.filter(row=>matchingClient(row,search.value)).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
+    results.replaceChildren(...matching.slice(0,30).map(row=>{
+      const choice=b(row.name,()=>setPerson(row),'client-option');
+      if (row.phone) choice.append(el('span',row.phone,'muted'));
+      return choice;
+    }));
+    if (!matching.length) results.append(dim(search.value.trim()?'Никого не нашли.':'Здесь появятся ваши клиенты.'));
     if (matching.length>30) results.append(dim('Уточните поиск, чтобы найти нужного клиента.'));
   }
   search.oninput=list;
@@ -289,51 +315,76 @@ function materialList(output) {
   return result;
 }
 function editVisit(row) {
-  dialog.close();
   const open=()=>setDraft({...blankVisit(),id:row.id,editing:row.created,baseRevision:row.revision??1,date:row.date,
     client:row.client,name:row.name,work:row.work/100,note:row.note,recipe:row.recipe,
     type:row.type,target:row.target,amount:row.amount,original:row.items,qty:Object.fromEntries(row.items.map(x=>[x.id,x.qty]))});
-  if ((!draft.editing || draft.id!==row.id) && hasDraft()) confirm('Открыть визит?','Текущий черновик будет заменён.',()=>{dialog.close();open();},'Открыть');
-  else open();
+  if ((!draft.editing || draft.id!==row.id) && hasDraft()) confirm('Открыть визит?','Текущий черновик будет заменён.',open,'Открыть');
+  else return open();
 }
 function hasDraft() {
-  const p=state.preferences;
-  const discountChanged=String(draft.amount||'')!==String(p.defaultAmount||'')
-    || draft.type!==p.defaultType || draft.target!==p.defaultTarget;
-  return Boolean(draft.editing||draft.client||String(draft.work??'')!==p.defaultWork||draft.recipe||draft.note||discountChanged||Object.keys(draft.qty).length);
+  const defaults=freshDraft();
+  return Boolean(draft.editing||draft.client||draft.date!==defaults.date||visitHasContent(draft,defaults,discount(defaults)));
 }
-function historyToDraft(row,person,withMaterials) {
+function historyToDraft(row,person) {
+  const defaults=freshDraft();
+  const repeat=repeatVisitMaterials(row.items,state.materials);
   const open=()=>{
-    const next={...freshDraft(),client:person.id,name:person.name,recipe:row.recipe,...(person.benefit?discount(person):{})};
-    if (withMaterials) {
-      next.work=row.work/100;
-      next.qty=Object.fromEntries(row.items.filter(x=>state.materials.some(m=>m.id===x.id&&m.active)).map(x=>[x.id,x.qty]));
-    }
-    dialog.close();
-    setDraft(next);
+    const next=withVisitClient({...defaults,date:draft.date,recipe:row.recipe,work:row.work/100,qty:repeat.qty},person,defaults);
+    if (repeat.skipped.length) next.skippedMaterials=repeat.skipped;
+    return setDraft(next);
   };
-  const expectedDiscount=person.benefit?discount(person):discount(freshDraft());
-  const matchesDiscount=Number(draft.amount||0)===expectedDiscount.amount && draft.type===expectedDiscount.type && draft.target===expectedDiscount.target;
-  const emptyForClient=!draft.editing && draft.client===person.id && String(draft.work??'')===state.preferences.defaultWork
-    && !draft.recipe && !draft.note && !Object.keys(draft.qty).length && matchesDiscount;
-  if (hasDraft() && !emptyForClient) confirm('Заполнить новый визит?','Текущий черновик будет заменён.',open,'Заполнить');
-  else open();
+  const replacesDraft=Boolean(draft.editing||visitHasContent(draft,defaults,clientDiscount(person,defaults)));
+  if (repeat.skipped.length) {
+    show('Проверьте расходники перед повтором',
+      dim('Эти позиции в архиве или сменили единицу измерения. Добавьте актуальные позиции вручную.'),
+      skippedMaterialsList(repeat.skipped),
+      ...(replacesDraft?[dim('Текущий черновик будет заменён.')]:[]),
+      actions(b('Отмена',()=>dialog.close()),b('Продолжить повтор',open,'primary')));
+  } else if (replacesDraft) confirm('Заполнить новый визит?','Текущий черновик будет заменён.',open,'Заполнить');
+  else return open();
+}
+function copyVisitFormula(row,person) {
+  const defaults=freshDraft();
+  const sameVisit=!draft.editing && draft.client===person.id;
+  const copy=async ()=>{
+    const next=sameVisit?draft:withVisitClient({...defaults,date:draft.date},person,defaults);
+    await setDraft({...next,recipe:row.recipe});
+    notify('Формула от '+showDate(row.date)+' перенесена');
+  };
+  if (sameVisit && draft.recipe && draft.recipe!==row.recipe) {
+    confirm('Заменить формулу?', 'В черновик попадёт формула от '+showDate(row.date)+'.',copy,'Заменить формулу');
+  } else if (!sameVisit && hasDraft()) {
+    confirm('Открыть новый визит с формулой?', 'Текущий черновик будет заменён. Выбранная дата сохранится.',copy,'Открыть новый визит');
+  } else return copy();
+}
+function skippedMaterialsList(rows) {
+  return box('ul','check-list',...rows.map(row=>el('li',row.name+' · '+quantityFormat.format(row.qty)+' '+row.unit)));
 }
 function visitPage() {
   const title=el('h1',draft.editing?'Редактирование визита':'Новый визит');
   const header=box('div','head',title);
-  if (draft.editing) header.append(b('Отменить правку',()=>confirm('Закрыть правку?','Изменения черновика будут удалены.',()=>{
-    dialog.close();setDraft(freshDraft());
-  },'Закрыть')));
+  if (draft.editing) header.append(b('Отменить правку',()=>confirm('Закрыть правку?','Изменения черновика будут удалены.',
+    ()=>setDraft(freshDraft()),'Закрыть')));
   const selected=state.clients.find(x=>x.id===draft.client);
-  const previous=selected&&state.visits.filter(x=>x.client===selected.id).sort(newest)[0];
-  const person=panel(box('div','row',el('strong',personLabel()),b(draft.client?'Изменить':'Выбрать клиента',chooseClient)));
-  if (previous && !draft.editing) person.append(b('Повторить прошлый визит',()=>historyToDraft(previous,selected,true)));
+  const person=panel(box('div','row',el('strong',personLabel()),b(draft.client?'Сменить клиента':'Выбрать клиента',chooseClient)));
+  const historyActions=box('div','actions visit-history-actions');
+  const refreshHistoryActions=()=>{
+    const history=visitSources(state.visits,selected?.id,draft.date);
+    historyActions.replaceChildren();
+    if (history.previous) historyActions.append(b('Повторить прошлый визит',()=>historyToDraft(history.previous,selected)));
+    if (history.formula) historyActions.append(b('Последняя формула окрашивания',()=>copyVisitFormula(history.formula,selected)));
+    historyActions.hidden=!historyActions.childElementCount;
+  };
+  if (selected && !draft.editing) {
+    refreshHistoryActions();
+    person.append(historyActions);
+  }
   const work=input('work',draft.work,{inputMode:'decimal',placeholder:'0'});
   const day=input('date',draft.date,{type:'date',required:true});
   const recipe=input('recipe',draft.recipe,{rows:3,maxLength:5000,placeholder:'Например, 7.1 + оксид 3%'});
   const note=input('note',draft.note,{rows:2,maxLength:3000});
   const amount=el('strong','0 ₽','amount'),fund=el('span'),net=el('span'),saving=el('p','','muted');
+  amount.setAttribute('aria-live','polite');
   const error=el('p','','danger');
   error.hidden=true;
   const update=()=>{
@@ -341,7 +392,7 @@ function visitPage() {
       const bill=calculate(draft,state.materials);
       amount.textContent=money(bill.total);
       fund.textContent='На закупку '+money(bill.fund);
-      net.textContent='Чистыми '+money(bill.net);
+      net.textContent='После себестоимости '+money(bill.net);
       net.classList.toggle('danger',bill.net<0);
       saving.textContent=bill.saving?'Скидка '+money(bill.saving):'';
       saving.hidden=!bill.saving;
@@ -358,8 +409,14 @@ function visitPage() {
   const amounts=box('aside','bill',box('div','summary',el('strong','Итог чека'),amount),box('div','row',fund,net),saving,error);
   const recipes=details('Формула окрашивания и заметка',box('div','stack',label('Формула',recipe),label('Заметка',note)),Boolean(draft.recipe||draft.note||state.preferences.expandRecipe));
   const discounts=details('Скидка',discountFields(draft),Boolean(draft.amount)||state.preferences.expandDiscount);
+  const missing=draft.skippedMaterials?.length?box('div','notice stack',el('strong','Проверьте расходники из прошлого визита'),
+    skippedMaterialsList(draft.skippedMaterials),b('Отметить проверенными',()=>{
+      delete draft.skippedMaterials;
+      remember();
+      missing.remove();
+    })):null;
   const materials=box('div','stack',box('div','head',el('h2','Расходники'),b('Шаги +/−',groupStepForm)),
-    dim('Количество можно ввести вручную, например 8,5 г.'),materialList(update));
+    ...(missing?[missing]:[]),materialList(update));
   if (draft.editing && draft.original.length) materials.append(b(draft.refresh?'Вернуть цены визита':'Обновить цены в этом визите',()=>{
     const apply=()=>{draft.refresh=!draft.refresh;remember();dialog.close();render();};
     if (draft.refresh) apply();
@@ -395,7 +452,7 @@ function visitPage() {
     if (savingDraft.editing) reportDate=saved.date;
     jump(savingDraft.editing?'report':'visit');
     notify('Визит сохранён · '+money(saved.total));
-  },draft.editing?'Сохранить изменения':'Сохранить визит',person,panel(label('Стоимость работы, ₽',work),label('Дата',day)),materials,recipes,discounts,amounts);
+  },draft.editing?'Сохранить изменения':'Сохранить визит',person,box('div','panel visit-basics',label('Стоимость работы, ₽',work),label('Дата',day)),materials,recipes,discounts,amounts);
   visitForm.id='visit-form';
   const submit=visitForm.lastChild;
   submit.setAttribute('form',visitForm.id);
@@ -407,11 +464,12 @@ function visitPage() {
     if (['work','date','recipe','note','amount','target','type'].includes(event.target.name)) {
       draft[event.target.name]=event.target.value;
       remember();
+      if (event.target===day && selected && !draft.editing) refreshHistoryActions();
       if (['work','amount','target','type'].includes(event.target.name)) update();
     }
   };
   update();
-  return box('section','',header,visitForm);
+  return box('section','visit-page',header,visitForm);
 }
 function clientForm(existing=null,pick=false) {
   const row=existing||{id:uid(),name:'',phone:'',note:'',benefit:false,...discount({})};
@@ -423,7 +481,7 @@ function clientForm(existing=null,pick=false) {
     requireThat(fields.name.trim(),'Укажите имя клиента.');
     const record={id:row.id,name:fields.name.trim(),phone:fields.phone.trim(),note:fields.note.trim(),benefit:benefit.checked,...discount(fields)};
     await write(data=>({...data,clients:data.clients.filter(x=>x.id!==record.id).concat(record)}));
-    if (pick) setPerson(record);
+    if (pick) await setPerson(record);
     else {
       dialog.close();
       render();
@@ -441,7 +499,10 @@ function clientCard(row) {
   description.append(actions(b('Изменить',()=>clientForm(row)),b('Удалить',()=>confirm('Удалить клиента?',
     'Сохранённые визиты и формулы останутся в итогах.',async ()=>{
       await write(data=>({...data,clients:data.clients.filter(x=>x.id!==row.id)}));
-      if (draft.client===row.id && !draft.editing) setPerson(null);
+      if (draft.client===row.id && !draft.editing) {
+        draft={...draft,client:'',name:''};
+        remember();
+      }
       dialog.close();
       render();
       notify('Клиент удалён');
@@ -450,7 +511,7 @@ function clientCard(row) {
   if (!history.length) host.append(dim('Визитов пока нет.'));
   appendPages(host,history,visit=>box('article','record',el('strong',showDate(visit.date)+' · '+money(visit.total)),
     el('p',visit.recipe||'Формула не записана.','prewrap'),actions(
-      b('Открыть визит',()=>editVisit(visit)),...(visit.recipe?[b('Копировать формулу',()=>historyToDraft(visit,row,false))]:[]))));
+      b('Открыть визит',()=>editVisit(visit)),...(visit.recipe?[b('Копировать формулу',()=>copyVisitFormula(visit,row))]:[])))); 
   show(row.name,box('div','stack',description,el('h3','История визитов'),host));
 }
 function appendPages(host,records,renderRow) {
@@ -469,10 +530,9 @@ function clientsPage() {
   const search=input('search','',{type:'search',placeholder:'Имя или телефон'});
   const results=box('div','stack');
   function showMatches() {
-    const q=search.value.trim().toLocaleLowerCase('ru');
-    const rows=state.clients.filter(x=>x.name.toLocaleLowerCase('ru').includes(q)||x.phone.includes(q)).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
+    const rows=state.clients.filter(row=>matchingClient(row,search.value)).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
     results.replaceChildren();
-    if (!rows.length) results.append(panel(dim(q?'Никого не нашли.':'Добавьте первого клиента, чтобы хранить его формулы и историю.')));
+    if (!rows.length) results.append(panel(dim(search.value.trim()?'Никого не нашли.':'Добавьте первого клиента, чтобы хранить его формулы и историю.')));
     appendPages(results,rows,row=>box('article','record',box('div','row',box('div','',el('strong',row.name),dim(row.phone||'Телефон не указан')),
       b('Карточка',()=>clientCard(row)))));
   }
@@ -484,38 +544,79 @@ function visitCard(row) {
   const controls=actions(b('Изменить',()=>editVisit(row)),b('Удалить',()=>confirm('Удалить визит?',
     'Визит за '+showDate(row.date)+' исчезнет из истории и итогов.',async ()=>{
       await flushDraft().catch(()=>{});
-      await write(data=>({...data,visits:data.visits.filter(x=>x.id!==row.id)}),draft.id===row.id);
+      await write(data=>{
+        const current=data.visits.find(x=>x.id===row.id);
+        requireThat(current && current.created===row.created && (current.revision??1)===(row.revision??1),
+          'Визит изменился. Откройте списки заново перед удалением.');
+        return {...data,visits:data.visits.filter(x=>x.id!==row.id)};
+      },draft.id===row.id);
       if (draft.id===row.id) draft=freshDraft();
       dialog.close();
       render();
       notify('Визит удалён');
     },'Удалить'),'danger'));
   show(row.name||'Визит без клиента',box('div','stack',dim(showDate(row.date)),panel(
-    box('div','row',el('strong','Чек'),el('strong',money(row.total))),dim('На закупку '+money(row.fund)+' · чистыми '+money(row.net))),
+    box('div','row',el('strong','Чек'),el('strong',money(row.total))),
+    dim('Себестоимость '+money(row.fund)+' · после себестоимости '+money(row.net))),
+    panel(box('div','row',el('span','Работа'),el('b',money(row.work))),
+      ...(row.saving?[box('div','row',el('span','Скидка'),el('b',money(row.saving)))]:[]),
+      ...(row.items.length?[el('h3','Расходники'),skippedMaterialsList(row.items)]:[])),
     ...(row.recipe?[el('p',row.recipe,'prewrap')]:[]),...(row.note?[el('p',row.note,'prewrap')]:[]),controls));
 }
-function reportPage() {
-  const mode=choose('period',reportMode,[['day','День'],['month','Месяц']]);
-  const picker=input('period-date',reportMode==='day'?reportDate:reportDate.slice(0,7),{type:reportMode==='day'?'date':'month',placeholder:'ГГГГ-ММ'});
-  mode.onchange=()=>{reportMode=mode.value;render();};
-  picker.onchange=()=>{
-    try {
-      reportDate=date(reportMode==='day'?picker.value:picker.value+'-01');
-      render();
-    } catch(error) {notify(error.message);}
+function reportPeriod() {
+  const modes=box('div','segments',...([['day','День'],['month','Месяц']].map(([value,title])=>{
+    const button=b(title,()=>{reportMode=value;render();});
+    button.setAttribute('aria-pressed',String(reportMode===value));
+    return button;
+  })));
+  const selectDate=value=>{
+    reportDate=date(value);
+    render();
   };
+  let fields;
+  if (reportMode==='month') {
+    const monthNames=new Intl.DateTimeFormat('ru-RU',{month:'long',timeZone:'UTC'});
+    const months=Array.from({length:12},(_,index)=>[String(index+1).padStart(2,'0'),monthNames.format(new Date(Date.UTC(2000,index,1)))]);
+    const month=choose('period-month',reportDate.slice(5,7),months);
+    const year=input('period-year',reportDate.slice(0,4),{inputMode:'numeric',maxLength:4});
+    const update=()=>{try {selectDate(year.value+'-'+month.value+'-01');} catch(error) {notify(error.message);}};
+    month.onchange=year.onchange=update;
+    fields=box('div','period-fields',label('Месяц',month),label('Год',year));
+  } else {
+    const day=input('period-date',reportDate,{type:'date',min:'1900-01-01',max:'2199-12-31'});
+    day.onchange=()=>{try {selectDate(day.value);} catch(error) {notify(error.message);}};
+    fields=label('Дата',day);
+  }
+  const move=(offset,title,mark)=>{
+    const value=shiftPeriod(reportDate,reportMode,offset);
+    const button=b(mark,()=>selectDate(value),'icon-button');
+    button.setAttribute('aria-label',title);
+    button.disabled=value<'1900-01-01'||value>'2199-12-31';
+    return button;
+  };
+  const arrows=box('div','period-arrows',
+    move(-1,reportMode==='month'?'Предыдущий месяц':'Предыдущий день','‹'),
+    b(reportMode==='month'?'Текущий месяц':'Сегодня',()=>selectDate(today())),
+    move(1,reportMode==='month'?'Следующий месяц':'Следующий день','›'));
+  return box('div','panel period-controls',modes,fields,arrows);
+}
+function reportPage() {
   const result=report(state,reportMode==='day'?reportDate:reportDate.slice(0,7));
-  const metric=(title,value,negative=false)=>box('div','panel',dim(title),el('b',value,negative?'danger':''));
-  const metrics=box('div','metrics',metric('Касса',money(result.total)),metric('Чистыми',money(result.net)),
-    metric('Начислено на закупку',money(result.fund)),metric('Потрачено на закупку',money(result.expenses)),
+  const metric=(title,value,negative=false,featured=false)=>box('div',featured?'panel featured':'panel',dim(title),el('b',value,negative?'danger':''));
+  const totals=box('div','metrics report-totals',metric('Выручка по визитам',money(result.total),false,true),
+    metric('После себестоимости',money(result.net),result.net<0,true),
+    metric('Выручка минус закупки',money(result.afterPurchases),result.afterPurchases<0,true));
+  const metrics=box('div','metrics report-fund',
+    metric('Себестоимость материалов',money(result.fund)),metric('Потрачено на закупки',money(result.expenses)),
     metric('Фонд за период',money(result.balance)+(result.balance<0?' · перерасход':''),result.balance<0),
     metric('Фонд за всё время',money(result.all)+(result.all<0?' · перерасход':''),result.all<0));
   const history=box('div','stack');
   if (!result.visits.length) history.append(panel(dim('За этот период визитов пока нет.')));
   appendPages(history,result.visits,row=>box('article','record',box('div','row',box('div','',el('strong',row.name||'Без клиента'),
     dim(showDate(row.date)+' · '+money(row.total))),b('Открыть',()=>visitCard(row)))));
-  return box('section','',el('h1','Итоги'),box('div','panel duo',label('Период',mode),label(reportMode==='day'?'Дата':'Месяц',picker)),
-    metrics,dim('Визитов: '+result.visits.length+' · средний чек '+money(result.average)),el('h2','Визиты периода'),history);
+  return box('section','report-page',el('h1','Итоги'),reportPeriod(),
+    totals,box('section','',el('h2','Фонд закупок'),metrics),
+    dim('Визитов: '+result.visits.length+' · средний чек '+money(result.average)),el('h2','Визиты периода'),history);
 }
 function purchaseForm(existing) {
   show(existing?'Редактировать закупку':'Новая закупка',form(async fields=>{
@@ -668,22 +769,30 @@ function materialsPage() {
     panel(label('Поиск расходников',query),box('div','duo',label('Группа',group),label('Статус',availability)),
       box('div','material-filter-row',label('Только избранное',favorites),b('Шаги +/−',groupStepForm))),list);
 }
-function restoreDocument(json) {
+async function restoreDocument(json) {
   let parsed;
   try { parsed=JSON.parse(json); } catch { throw new Error('Файл не содержит резервную копию.'); }
   const imported=restore(parsed);
-  confirm('Восстановить записи?',
-    'Файл заменит местные записи. В копии визитов: '+imported.visits.length+', клиентов: '+imported.clients.length+'.',async ()=>{
-      await flushDraft().catch(()=>{});
-      await write(()=>imported,true);
-      applyPreferences();
-      draft=freshDraft();
-      reportDate=today();
-      reportMode=state.preferences.reportMode;
-      dialog.close();
-      render();
-      notify('Записи восстановлены.');
-    },'Восстановить');
+  const current=await readBackupState();
+  const reviewed=backup(current);
+  const counts=data=>data.visits.length+' виз. · '+data.clients.length+' кл. · '+data.purchases.length+' зак.';
+  show('Восстановить записи?',
+    box('div','stack',dim('Копия заменит текущие записи и черновик на этом устройстве.'),
+      box('dl','restore-summary',el('dt','Сейчас'),el('dd',counts(current)),el('dt','В копии'),el('dd',counts(imported))),
+      actions(b('Отмена',()=>dialog.close()),b('Заменить записи',async ()=>{
+        await flushDraft().catch(()=>{});
+        await write(data=>{
+          requireThat(backup(data)===reviewed,'Записи изменились после просмотра копии. Откройте файл снова.');
+          return imported;
+        },true);
+        applyPreferences();
+        draft=freshDraft();
+        reportDate=today();
+        reportMode=state.preferences.reportMode;
+        dialog.close();
+        render();
+        notify('Записи восстановлены.');
+      },'danger'))));
 }
 let checkingBackupReminder=false;
 
@@ -717,12 +826,12 @@ function exportBackup() {
   const entry=form(async ()=>{
     message.textContent='';
     try {
-      requireThat(first.value.trim() && first.value.length>=8,'Введите пароль от 8 символов.');
-      requireThat(first.value===second.value,'Пароли не совпадают.');
-      await flushDraft().catch(()=>{});
-      const saving=native('exportBackup',{password:first.value,json:backup(state),date:today()});
+      const password=first.value;
+      requireThat(password.trim() && password.length>=8,'Введите пароль от 8 символов.');
+      requireThat(password===second.value,'Пароли не совпадают.');
       first.value=second.value='';
-      const archive=await saving;
+      const latest=await readBackupState();
+      const archive=await native('exportBackup',{password,json:backup(latest),date:today()});
       if (!archive) return;
       if (inAPK) {await confirmBackupSaved();return;}
       show('Копия готова',dim('Сохраните зашифрованный файл вне этого устройства.'),
@@ -754,7 +863,7 @@ function askWhetherBackupWasSaved() {
 async function importBackup() {
   const selection=await native('openBackup');
   if (!selection) return;
-  if (!selection.protected) {restoreDocument(selection.json);return;}
+  if (!selection.protected) {await restoreDocument(selection.json);return;}
   const password=input('password','',{type:'password',required:true,maxLength:128,autocomplete:'off',spellcheck:false});
   const message=el('p','','danger');
   message.setAttribute('role','status');
@@ -763,13 +872,14 @@ async function importBackup() {
     try {
       const opening=native('unlockBackup',{password:password.value});
       password.value='';
-      restoreDocument(await opening);
+      await restoreDocument(await opening);
     } catch(error) { message.textContent=error.message; }
   },'Проверить пароль',label('Пароль копии',password),message));
 }
 function backupsPage() {
   return box('section','',el('h1','Резервная копия'),panel(
-    dim('Сохраните защищённый файл в «Файлы» вне телефона. Копии .kolorist можно переносить между Android и iPhone. Старые JSON тоже открываются.'),
+    dim('Сохраните файл .kolorist в облако или на компьютер и храните пароль отдельно. Копию можно перенести на другой телефон.'),
+    dim('В копию входят клиенты, визиты, материалы, закупки и настройки. Текущий черновик в файл не входит.'),
     b('Создать копию с паролем',exportBackup,'primary'),b('Восстановить из файла',importBackup)));
 }
 function applyPreferences() {
@@ -831,16 +941,20 @@ function tour(step=0) {
     ()=>step+1===steps.length?done():tour(step+1),'primary')));
 }
 function morePage() {
-  return box('section','',el('h1','Ещё'),panel(
-    b('Закупки',()=>jump('purchases')),b('Расходники и цены',()=>jump('materials')),
-    b('Шаги +/−',groupStepForm),b('Настройки',()=>jump('settings')),
-    b('Резервная копия',()=>jump('backup')),b('Посмотреть обучение',()=>tour()),
+  const links=box('div','menu-grid',
+    b('Расходники и цены',()=>jump('materials')),b('Закупки',()=>jump('purchases')),
+    b('Шаги +/−',groupStepForm),b('Настройки',()=>jump('settings')));
+  const help=box('div','actions',b('Посмотреть обучение',()=>tour()),
     ...(!inAPK && !matchMedia('(display-mode: standalone)').matches && !navigator.standalone?
-      [b('Установить на телефон',installApp)]:[])),
-    dim('Записи остаются на этом устройстве. Часовой пояс: '+state.preferences.zone+'.'));
+      [b('Установить на телефон',installApp)]:[]));
+  return box('section','',el('h1','Ещё'),links,
+    box('div','panel stack backup-callout',el('h2','Записи на этом устройстве'),
+      dim('Защищённая копия пригодится при смене телефона или очистке данных браузера.'),
+      b('Резервная копия',()=>jump('backup'),'primary')),help);
 }
 const views={visit:visitPage,clients:clientsPage,report:reportPage,more:morePage,purchases:purchasesPage,materials:materialsPage,backup:backupsPage,settings:settingsPage};
 function render() {
+  document.body.dataset.view=tab;
   const dock=$('visit-dock');
   dock.replaceChildren();
   dock.hidden=true;
@@ -903,8 +1017,11 @@ function showActivation() {
 function updateKeyboardLayout() {
   const viewport=window.visualViewport;
   const field=document.activeElement;
-  document.body.classList.toggle('keyboard',Boolean(viewport && /^(INPUT|TEXTAREA)$/.test(field?.tagName)
-    && window.innerHeight-viewport.height>110));
+  const keyboard=Boolean(viewport && viewport.scale===1 && /^(INPUT|TEXTAREA)$/.test(field?.tagName)
+    && window.innerHeight-viewport.height>110);
+  document.body.classList.toggle('keyboard',keyboard);
+  if (keyboard) document.body.style.setProperty('--keyboard-viewport',viewport.height+'px');
+  else document.body.style.removeProperty('--keyboard-viewport');
 }
 window.visualViewport?.addEventListener('resize',updateKeyboardLayout);
 document.addEventListener('focusin',updateKeyboardLayout);
@@ -936,6 +1053,7 @@ async function enableOffline() {
     const registration=await navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     $('offline').textContent='Готово офлайн';
+    $('offline').dataset.ready='';
     registration.update().catch(()=>{});
     if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) navigator.storage?.persist?.().catch(()=>{});
   } catch {$('offline').textContent='Данные на устройстве';}
